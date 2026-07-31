@@ -1,8 +1,40 @@
 // CSV'nin ilk satirlarini Gemini'ye analiz ettirip yapisal bir JSON semasi dondurur.
 // Harici bagimlilik yok: Node'un global fetch'i kullaniliyor.
 
-const GEMINI_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const FALLBACK_MODEL = "models/gemini-flash-latest";
+
+// Modeli sabit yazmak yerine kullanilabilir modeller arasindan dinamik secer.
+// Oncelik: adinda "flash-lite" gecen -> adinda "flash" gecen -> generateContent destekleyen ilk model.
+async function resolveModelName(key) {
+  let listRes;
+  try {
+    listRes = await fetch(`${GEMINI_API_BASE}/models`, {
+      headers: { "x-goog-api-key": key },
+    });
+  } catch {
+    return { modelName: FALLBACK_MODEL, availableModels: null };
+  }
+
+  if (!listRes.ok) {
+    return { modelName: FALLBACK_MODEL, availableModels: null };
+  }
+
+  const listData = await listRes.json();
+  const models = (listData?.models || []).filter((m) =>
+    m?.supportedGenerationMethods?.includes("generateContent")
+  );
+  const availableModels = models.map((m) => m.name);
+
+  const flashLite = models.find((m) => m.name?.includes("flash-lite"));
+  const flash = models.find((m) => m.name?.includes("flash"));
+  const chosen = flashLite || flash || models[0];
+
+  return {
+    modelName: chosen?.name || FALLBACK_MODEL,
+    availableModels,
+  };
+}
 
 // CORS basliklari her yanitta ayarlanir (hata yanitlari dahil).
 function setCors(res) {
@@ -55,7 +87,10 @@ export default async function handler(req, res) {
       "hasHeader (true/false). CSV ornegi:\n\n" +
       sample;
 
-    const geminiRes = await fetch(GEMINI_URL, {
+    const { modelName, availableModels } = await resolveModelName(key);
+    const geminiUrl = `${GEMINI_API_BASE}/${modelName}:generateContent`;
+
+    const geminiRes = await fetch(geminiUrl, {
       method: "POST",
       headers: {
         "x-goog-api-key": key,
@@ -74,6 +109,8 @@ export default async function handler(req, res) {
         error: "Gemini API hatasi",
         status: geminiRes.status,
         message: detail,
+        model: modelName,
+        availableModels,
       });
     }
 
