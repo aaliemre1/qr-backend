@@ -2,38 +2,48 @@
 // Harici bagimlilik yok: Node'un global fetch'i kullaniliyor.
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
-const FALLBACK_MODEL = "models/gemini-flash-latest";
 
-// Modeli sabit yazmak yerine kullanilabilir modeller arasindan dinamik secer.
-// Oncelik: adinda "flash-lite" gecen -> adinda "flash" gecen -> generateContent destekleyen ilk model.
-async function resolveModelName(key) {
-  let listRes;
-  try {
-    listRes = await fetch(`${GEMINI_API_BASE}/models`, {
-      headers: { "x-goog-api-key": key },
+// Denenecek modeller, oncelik sirasiyla. Kotasi 0 olan modelleri (429) veya
+// artik var olmayan modelleri (404) atlayip siradakine gecmek icin kullanilir.
+const MODEL_CANDIDATES = [
+  "models/gemini-flash-lite-latest",
+  "models/gemini-flash-latest",
+  "models/gemini-3.5-flash-lite",
+  "models/gemini-3.5-flash",
+];
+
+// Aday modelleri sirayla dener. Ilk basarili (200) yaniti dondurur.
+// 429 (kota) veya 404 (model yok) durumunda siradaki adaya gecer.
+// Baska bir hata (400, 500 vb.) alinirsa hemen o hatayla doner.
+async function callGeminiWithFallback(key, requestBody) {
+  let lastError = null;
+
+  for (const modelName of MODEL_CANDIDATES) {
+    const geminiUrl = `${GEMINI_API_BASE}/${modelName}:generateContent`;
+    const geminiRes = await fetch(geminiUrl, {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": key,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
     });
-  } catch {
-    return { modelName: FALLBACK_MODEL, availableModels: null };
+
+    if (geminiRes.ok) {
+      return { ok: true, modelName, response: geminiRes };
+    }
+
+    const detail = await geminiRes.text();
+    lastError = { modelName, status: geminiRes.status, message: detail };
+
+    if (geminiRes.status === 429 || geminiRes.status === 404) {
+      continue;
+    }
+
+    return { ok: false, fatal: true, ...lastError };
   }
 
-  if (!listRes.ok) {
-    return { modelName: FALLBACK_MODEL, availableModels: null };
-  }
-
-  const listData = await listRes.json();
-  const models = (listData?.models || []).filter((m) =>
-    m?.supportedGenerationMethods?.includes("generateContent")
-  );
-  const availableModels = models.map((m) => m.name);
-
-  const flashLite = models.find((m) => m.name?.includes("flash-lite"));
-  const flash = models.find((m) => m.name?.includes("flash"));
-  const chosen = flashLite || flash || models[0];
-
-  return {
-    modelName: chosen?.name || FALLBACK_MODEL,
-    availableModels,
-  };
+  return { ok: false, fatal: false, ...lastError };
 }
 
 // CORS basliklari her yanitta ayarlanir (hata yanitlari dahil).
@@ -87,34 +97,33 @@ export default async function handler(req, res) {
       "hasHeader (true/false). CSV ornegi:\n\n" +
       sample;
 
-    const { modelName, availableModels } = await resolveModelName(key);
-    const geminiUrl = `${GEMINI_API_BASE}/${modelName}:generateContent`;
-
-    const geminiRes = await fetch(geminiUrl, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": key,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: PROMPT }] }],
-        // Modelden dogrudan JSON metni istiyoruz.
-        generationConfig: { responseMimeType: "application/json" },
-      }),
+    const result = await callGeminiWithFallback(key, {
+      contents: [{ parts: [{ text: PROMPT }] }],
+      // Modelden dogrudan JSON metni istiyoruz.
+      generationConfig: { responseMimeType: "application/json" },
     });
 
-    if (!geminiRes.ok) {
-      const detail = await geminiRes.text();
-      return res.status(geminiRes.status).json({
-        error: "Gemini API hatasi",
-        status: geminiRes.status,
-        message: detail,
-        model: modelName,
-        availableModels,
+    if (!result.ok) {
+      if (result.fatal) {
+        return res.status(result.status).json({
+          error: "Gemini API hatasi",
+          status: result.status,
+          message: result.message,
+          model: result.modelName,
+        });
+      }
+
+      // Hicbir aday model basarili olmadi (hepsi 429/404).
+      return res.status(502).json({
+        error: "Hicbir Gemini modeli kullanilamadi",
+        lastModel: result.modelName,
+        lastStatus: result.status,
+        lastMessage: result.message,
+        triedModels: MODEL_CANDIDATES,
       });
     }
 
-    const data = await geminiRes.json();
+    const data = await result.response.json();
     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
 
     if (!text) {
